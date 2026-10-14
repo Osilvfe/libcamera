@@ -286,6 +286,21 @@ int V4L2M2MConverter::V4L2M2MStream::applyControls(ControlList &ctrls,
 V4L2M2MConverter::V4L2M2MConverter(std::shared_ptr<MediaDevice> media)
 	: Converter(media), media_(media)
 {
+	initialize();
+}
+
+/**
+ * \brief Construct a V4L2M2MConverter instance from a video device node
+ * \param[in] deviceNode The V4L2 M2M video device node
+ */
+V4L2M2MConverter::V4L2M2MConverter(const std::string &deviceNode)
+	: Converter(deviceNode)
+{
+	initialize();
+}
+
+void V4L2M2MConverter::initialize()
+{
 	if (deviceNode().empty())
 		return;
 
@@ -420,7 +435,11 @@ V4L2M2MConverter::strideAndFrameSize(const PixelFormat &pixelFormat,
 	if (ret < 0)
 		return std::make_tuple(0, 0);
 
-	return std::make_tuple(format.planes[0].bpl, format.planes[0].size);
+	unsigned int frameSize = 0;
+	for (unsigned int i = 0; i < format.planesCount; ++i)
+		frameSize += format.planes[i].size;
+
+	return std::make_tuple(format.planes[0].bpl, frameSize);
 }
 
 /**
@@ -786,6 +805,9 @@ int V4L2M2MConverter::applyControls(const Stream *stream, ControlList &ctrls,
 int V4L2M2MConverter::allocateRequests(unsigned int count,
 				       std::vector<std::unique_ptr<V4L2Request>> *requests)
 {
+	if (!media_)
+		return -ENOTSUP;
+
 	/* \todo The acquire() must be moved to the right place. */
 	media_->acquire();
 	if (!media_->busy())
@@ -801,6 +823,9 @@ int V4L2M2MConverter::allocateRequests(unsigned int count,
  */
 bool V4L2M2MConverter::supportsRequests()
 {
+	if (!media_)
+		return false;
+
 	/* \todo The acquire() must be moved to the right place. */
 	media_->acquire();
 	if (!media_->busy())

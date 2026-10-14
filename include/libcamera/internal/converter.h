@@ -48,6 +48,7 @@ public:
 	};
 
 	Converter(std::shared_ptr<MediaDevice> media, Features features = Feature::None);
+	Converter(const std::string &deviceNode, Features features = Feature::None);
 	virtual ~Converter();
 
 	virtual int loadConfiguration(const std::string &filename) = 0;

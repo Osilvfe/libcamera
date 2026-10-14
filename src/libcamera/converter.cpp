@@ -70,6 +70,7 @@ LOG_DEFINE_CATEGORY(Converter)
  * media graph entities and use its device node as the converter device node.
  */
 Converter::Converter(std::shared_ptr<MediaDevice> media, Features features)
+	: features_(features)
 {
 	const std::vector<MediaEntity *> &entities = media->entities();
 	auto it = std::find_if(entities.begin(), entities.end(),
@@ -84,7 +85,16 @@ Converter::Converter(std::shared_ptr<MediaDevice> media, Features features)
 	}
 
 	deviceNode_ = (*it)->deviceNode();
-	features_ = features;
+}
+
+/**
+ * \brief Construct a Converter instance from a video device node
+ * \param[in] deviceNode The video device node implementing the converter
+ * \param[in] features Features flags representing supported features
+ */
+Converter::Converter(const std::string &deviceNode, Features features)
+	: features_(features), deviceNode_(deviceNode)
+{
 }
 
 Converter::~Converter()

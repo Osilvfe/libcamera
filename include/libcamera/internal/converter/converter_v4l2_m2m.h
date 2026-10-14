@@ -38,6 +38,7 @@ class V4L2M2MConverter : public Converter
 {
 public:
 	V4L2M2MConverter(std::shared_ptr<MediaDevice> media);
+	V4L2M2MConverter(const std::string &deviceNode);
 
 	int loadConfiguration([[maybe_unused]] const std::string &filename) override { return 0; }
 	bool isValid() const override { return m2m_ != nullptr; }
@@ -82,6 +83,8 @@ public:
 	bool supportsRequests();
 
 private:
+	void initialize();
+
 	class V4L2M2MStream : protected Loggable
 	{
 	public:
