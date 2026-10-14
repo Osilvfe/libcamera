@@ -4,6 +4,10 @@ proxy_install_dir = libcamera_libexecdir
 
 # generate {pipeline}_ipa_proxy_worker.cpp
 foreach mojom : ipa_mojoms
+    if mojom['name'] == 'soft' and not get_option('ipas').contains('simple')
+        continue
+    endif
+
     worker = custom_target(mojom['name'] + '_proxy_worker',
                            input : mojom['mojom'],
                            output : mojom['name'] + '_ipa_proxy_worker.cpp',
