@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <limits>
 #include <list>
@@ -42,6 +44,7 @@
 #include "libcamera/internal/camera_sensor.h"
 #include "libcamera/internal/camera_sensor_properties.h"
 #include "libcamera/internal/converter.h"
+#include "libcamera/internal/converter/converter_v4l2_m2m.h"
 #include "libcamera/internal/delayed_controls.h"
 #include "libcamera/internal/device_enumerator.h"
 #include "libcamera/internal/formats.h"
@@ -256,6 +259,11 @@ struct SimplePipelineInfo {
 	 * The Software ISP can't be used together with the converters.
 	 */
 	bool swIspEnabled;
+	/*
+	 * Optional standalone V4L2 M2M converter name from sysfs. Unlike media
+	 * graph converters, this converter is required when specified.
+	 */
+	const char *converterDevice = nullptr;
 };
 
 namespace {
@@ -268,7 +276,7 @@ static const SimplePipelineInfo supportedDevices[] = {
 	{ "j721e-csi2rx", {}, true },
 	{ "mtk-seninf", { { "mtk-mdp", 3 } }, false },
 	{ "mxc-isi", {}, false },
-	{ "qcom-camss", {}, true },
+	{ "qcom-camss", {}, false, "qcom-camera-icp-bps" },
 	{ "sun6i-csi", {}, false },
 };
 
@@ -276,6 +284,28 @@ bool isRaw(const StreamConfiguration &cfg)
 {
 	return libcamera::PixelFormatInfo::info(cfg.pixelFormat).colourEncoding ==
 	       libcamera::PixelFormatInfo::ColourEncodingRAW;
+}
+
+std::string findVideoDevice(const std::string &name)
+{
+	const std::filesystem::path sysfs("/sys/class/video4linux");
+	std::error_code error;
+
+	for (std::filesystem::directory_iterator iter(sysfs, error), end;
+	     !error && iter != end; iter.increment(error)) {
+		std::ifstream nameFile(iter->path() / "name");
+		std::string deviceName;
+
+		if (!std::getline(nameFile, deviceName) || deviceName != name)
+			continue;
+
+		std::filesystem::path deviceNode =
+			std::filesystem::path("/dev") / iter->path().filename();
+		if (std::filesystem::exists(deviceNode, error) && !error)
+			return deviceNode;
+	}
+
+	return {};
 }
 
 } /* namespace */
@@ -478,6 +508,7 @@ public:
 	V4L2VideoDevice *video(const MediaEntity *entity);
 	V4L2Subdevice *subdev(const MediaEntity *entity);
 	std::shared_ptr<MediaDevice> converter() { return converter_; }
+	const std::string &converterDeviceNode() const { return converterDeviceNode_; }
 	bool swIspEnabled() const { return swIspEnabled_; }
 
 protected:
@@ -511,6 +542,7 @@ private:
 	std::map<const MediaEntity *, EntityData> entities_;
 
 	std::shared_ptr<MediaDevice> converter_;
+	std::string converterDeviceNode_;
 	bool swIspEnabled_;
 };
 
@@ -661,7 +693,23 @@ int SimpleCameraData::init()
 
 	/* Open the converter, if any. */
 	std::shared_ptr<MediaDevice> converter = pipe->converter();
-	if (converter) {
+	if (!pipe->converterDeviceNode().empty()) {
+		converter_ = std::make_unique<V4L2M2MConverter>(
+			pipe->converterDeviceNode());
+		if (!converter_->isValid()) {
+			LOG(SimplePipeline, Error)
+				<< "Failed to open required converter "
+				<< pipe->converterDeviceNode();
+			return -ENODEV;
+		}
+
+		converter_->inputBufferReady.connect(this, &SimpleCameraData::conversionInputDone);
+		converter_->outputBufferReady.connect(this, &SimpleCameraData::conversionOutputDone);
+
+		LOG(SimplePipeline, Warning)
+			<< "Using hardware converter " << pipe->converterDeviceNode()
+			<< " without ISP statistics; AE/AWB are unavailable and sensor controls remain fixed";
+	} else if (converter) {
 		converter_ = ConverterFactoryBase::create(converter);
 		if (!converter_) {
 			LOG(SimplePipeline, Warning)
@@ -2508,12 +2556,24 @@ bool SimplePipelineHandler::matchDevice(std::shared_ptr<MediaDevice> media,
 {
 	unsigned int numStreams = 1;
 
-	for (const auto &[name, streams] : info.converters) {
-		DeviceMatch converterMatch(name);
-		converter_ = acquireMediaDevice(enumerator, converterMatch);
-		if (converter_) {
-			numStreams = streams;
-			break;
+	if (info.converterDevice) {
+		converterDeviceNode_ = findVideoDevice(info.converterDevice);
+		if (converterDeviceNode_.empty()) {
+			LOG(SimplePipeline, Error)
+				<< "Required converter '" << info.converterDevice
+				<< "' not found";
+			return false;
+		}
+
+		numStreams = 2;
+	} else {
+		for (const auto &[name, streams] : info.converters) {
+			DeviceMatch converterMatch(name);
+			converter_ = acquireMediaDevice(enumerator, converterMatch);
+			if (converter_) {
+				numStreams = streams;
+				break;
+			}
 		}
 	}
 
@@ -2528,17 +2588,19 @@ bool SimplePipelineHandler::matchDevice(std::shared_ptr<MediaDevice> media,
 	}
 
 	swIspEnabled_ = info.swIspEnabled;
-	const GlobalConfiguration &configuration = cameraManager()->_d()->configuration();
-	for (const ValueNode &entry :
-	     configuration.configuration()["pipelines"]["simple"]["supported_devices"]
-		     .asList()) {
-		auto name = entry["driver"].get<std::string>();
-		if (name == info.driver) {
-			swIspEnabled_ = entry["software_isp"].get<bool>().value_or(swIspEnabled_);
-			LOG(SimplePipeline, Debug)
-				<< "Configuration file overrides software ISP for "
-				<< info.driver << " to " << swIspEnabled_;
-			break;
+	if (!info.converterDevice) {
+		const GlobalConfiguration &configuration = cameraManager()->_d()->configuration();
+		for (const ValueNode &entry :
+		     configuration.configuration()["pipelines"]["simple"]["supported_devices"]
+			     .asList()) {
+			auto name = entry["driver"].get<std::string>();
+			if (name == info.driver) {
+				swIspEnabled_ = entry["software_isp"].get<bool>().value_or(swIspEnabled_);
+				LOG(SimplePipeline, Debug)
+					<< "Configuration file overrides software ISP for "
+					<< info.driver << " to " << swIspEnabled_;
+				break;
+			}
 		}
 	}
 
