@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -33,6 +34,7 @@
 #include <libcamera/camera.h>
 #include <libcamera/color_space.h>
 #include <libcamera/control_ids.h>
+#include <libcamera/formats.h>
 #include <libcamera/geometry.h>
 #include <libcamera/pixel_format.h>
 #include <libcamera/stream.h>
@@ -47,8 +49,10 @@
 #include "libcamera/internal/converter/converter_v4l2_m2m.h"
 #include "libcamera/internal/delayed_controls.h"
 #include "libcamera/internal/device_enumerator.h"
+#include "libcamera/internal/dma_buf_allocator.h"
 #include "libcamera/internal/formats.h"
 #include "libcamera/internal/global_configuration.h"
+#include "libcamera/internal/mapped_framebuffer.h"
 #include "libcamera/internal/media_device.h"
 #include "libcamera/internal/pipeline_handler.h"
 #include "libcamera/internal/request.h"
@@ -329,6 +333,7 @@ public:
 			 Transform transform = Transform::Identity);
 	void imageBufferReady(FrameBuffer *buffer);
 	void clearIncompleteRequests();
+	void resetHardwareAe();
 	int handleFocusControls(Request *request);
 	void updateAutoFocus(Request *request, const ControlList &metadata);
 	int handleFlashControls(Request *request);
@@ -410,6 +415,14 @@ public:
 	bool useConversion_;
 
 	std::unique_ptr<Converter> converter_;
+	bool hardwareAeEnabled_ = false;
+	unsigned int hardwareAeFramesUntilUpdate_ = 0;
+	int32_t hardwareAeExposure_ = 0;
+	int32_t hardwareAeExposureMin_ = 0;
+	int32_t hardwareAeExposureMax_ = 0;
+	int32_t hardwareAeGain_ = 0;
+	int32_t hardwareAeGainMin_ = 0;
+	int32_t hardwareAeGainMax_ = 0;
 #ifdef HAVE_SOFTWARE_ISP
 	std::unique_ptr<SoftwareIsp> swIsp_;
 #endif
@@ -454,6 +467,7 @@ private:
 	void tryCompleteRequest(Request *request);
 	void conversionInputDone(FrameBuffer *buffer);
 	void conversionOutputDone(FrameBuffer *buffer);
+	void processHardwareAe(FrameBuffer *buffer);
 
 #ifdef HAVE_SOFTWARE_ISP
 	void ispStatsReady(uint32_t frame, uint32_t bufferId);
@@ -714,7 +728,21 @@ int SimpleCameraData::init()
 
 		LOG(SimplePipeline, Warning)
 			<< "Using hardware converter " << pipe->converterDeviceNode()
-			<< " without ISP statistics; AE/AWB are unavailable and sensor controls remain fixed";
+			<< " with output-luma AE; AWB statistics are unavailable";
+
+		const ControlInfoMap &sensorControls = sensor_->controls();
+		auto exposure = sensorControls.find(V4L2_CID_EXPOSURE);
+		auto gain = sensorControls.find(V4L2_CID_ANALOGUE_GAIN);
+		if (exposure == sensorControls.end() || gain == sensorControls.end()) {
+			LOG(SimplePipeline, Warning)
+				<< "Sensor lacks exposure or analogue-gain control; hardware AE disabled";
+		} else {
+			hardwareAeExposureMin_ = exposure->second.min().get<int32_t>();
+			hardwareAeExposureMax_ = exposure->second.max().get<int32_t>();
+			hardwareAeGainMin_ = gain->second.min().get<int32_t>();
+			hardwareAeGainMax_ = gain->second.max().get<int32_t>();
+			hardwareAeEnabled_ = true;
+		}
 	} else if (converter) {
 		converter_ = ConverterFactoryBase::create(converter);
 		if (!converter_) {
@@ -1674,9 +1702,150 @@ void SimpleCameraData::conversionInputDone(FrameBuffer *buffer)
 	}
 }
 
+void SimpleCameraData::resetHardwareAe()
+{
+	if (!hardwareAeEnabled_)
+		return;
+
+	const std::vector<uint32_t> ids = {
+		V4L2_CID_EXPOSURE,
+		V4L2_CID_ANALOGUE_GAIN,
+	};
+	ControlList controls = sensor_->getControls(ids);
+	if (!controls.contains(V4L2_CID_EXPOSURE) ||
+	    !controls.contains(V4L2_CID_ANALOGUE_GAIN)) {
+		LOG(SimplePipeline, Warning)
+			<< "Failed to read initial sensor controls; hardware AE disabled";
+		hardwareAeEnabled_ = false;
+		return;
+	}
+
+	hardwareAeExposure_ = controls.get(V4L2_CID_EXPOSURE).get<int32_t>();
+	hardwareAeGain_ = controls.get(V4L2_CID_ANALOGUE_GAIN).get<int32_t>();
+	hardwareAeFramesUntilUpdate_ = 0;
+
+	LOG(SimplePipeline, Debug)
+		<< "Hardware AE starts at exposure " << hardwareAeExposure_
+		<< " gain " << hardwareAeGain_;
+}
+
+void SimpleCameraData::processHardwareAe(FrameBuffer *buffer)
+{
+	/*
+	 * Leave enough time for the two-frame sensor delay and the converter's
+	 * internal capture queue before using the next output sample.
+	 */
+	static constexpr unsigned int kUpdateInterval = 8;
+	static constexpr unsigned int kSampleStep = 16;
+	static constexpr double kBlackLevel = 16.0;
+	static constexpr double kTargetMean = 96.0;
+	static constexpr double kTargetTolerance = 8.0;
+	static constexpr double kMaximumStep = 2.0;
+
+	if (!hardwareAeEnabled_)
+		return;
+
+	if (hardwareAeFramesUntilUpdate_) {
+		--hardwareAeFramesUntilUpdate_;
+		return;
+	}
+	hardwareAeFramesUntilUpdate_ = kUpdateInterval;
+
+	Request *request = buffer->request();
+	const StreamConfiguration *configuration = nullptr;
+	for (const auto &[stream, output] : request->buffers()) {
+		if (output == buffer) {
+			configuration = &stream->configuration();
+			break;
+		}
+	}
+
+	if (!configuration || configuration->pixelFormat != formats::NV12)
+		return;
+
+	const unsigned int width = configuration->size.width;
+	const unsigned int height = configuration->size.height;
+	const unsigned int stride = configuration->stride;
+	if (!width || !height || stride < width || buffer->planes().empty())
+		return;
+
+	DmaSyncer sync(buffer->planes()[0].fd, DmaSyncer::SyncType::Read);
+	MappedFrameBuffer mapped(buffer, MappedFrameBuffer::MapFlag::Read);
+	if (!mapped.isValid() || mapped.planes().empty() ||
+	    mapped.planes()[0].size() < static_cast<size_t>(stride) * height) {
+		LOG(SimplePipeline, Warning)
+			<< "Failed to map hardware ISP output for AE statistics";
+		return;
+	}
+
+	const Span<uint8_t> &luma = mapped.planes()[0];
+	uint64_t sum = 0;
+	uint64_t samples = 0;
+	for (unsigned int y = kSampleStep / 2; y < height; y += kSampleStep) {
+		const uint8_t *row = luma.data() + static_cast<size_t>(y) * stride;
+		for (unsigned int x = kSampleStep / 2; x < width; x += kSampleStep) {
+			sum += row[x];
+			++samples;
+		}
+	}
+
+	if (!samples)
+		return;
+
+	const double mean = static_cast<double>(sum) / samples;
+	LOG(SimplePipeline, Debug)
+		<< "Hardware AE mean " << mean << " exposure "
+		<< hardwareAeExposure_ << " gain " << hardwareAeGain_;
+
+	if (mean >= kTargetMean - kTargetTolerance &&
+	    mean <= kTargetMean + kTargetTolerance)
+		return;
+
+	const double signal = std::max(mean - kBlackLevel, 1.0);
+	const double targetSignal = kTargetMean - kBlackLevel;
+	const double factor = std::clamp(targetSignal / signal,
+					 1.0 / kMaximumStep, kMaximumStep);
+	const double targetProduct = static_cast<double>(hardwareAeExposure_) *
+				     hardwareAeGain_ * factor;
+	int32_t exposure = hardwareAeExposure_;
+	int32_t gain = hardwareAeGain_;
+
+	if (factor > 1.0) {
+		exposure = std::clamp<int32_t>(
+			std::lround(hardwareAeExposure_ * factor),
+			hardwareAeExposureMin_, hardwareAeExposureMax_);
+		gain = std::clamp<int32_t>(std::lround(targetProduct / exposure),
+					  hardwareAeGainMin_, hardwareAeGainMax_);
+	} else {
+		gain = std::clamp<int32_t>(std::lround(hardwareAeGain_ * factor),
+					  hardwareAeGainMin_, hardwareAeGainMax_);
+		exposure = std::clamp<int32_t>(std::lround(targetProduct / gain),
+					      hardwareAeExposureMin_, hardwareAeExposureMax_);
+	}
+
+	if (exposure == hardwareAeExposure_ && gain == hardwareAeGain_)
+		return;
+
+	ControlList controls(sensor_->controls());
+	controls.set(V4L2_CID_EXPOSURE, exposure);
+	controls.set(V4L2_CID_ANALOGUE_GAIN, gain);
+	if (!delayedCtrls_->push(controls)) {
+		LOG(SimplePipeline, Warning)
+			<< "Failed to queue hardware AE sensor controls";
+		return;
+	}
+
+	if (!frameStartEmitter_)
+		sensor_->setControls(&controls);
+
+	hardwareAeExposure_ = exposure;
+	hardwareAeGain_ = gain;
+}
+
 void SimpleCameraData::conversionOutputDone(FrameBuffer *buffer)
 {
 	SimplePipelineHandler *pipe = SimpleCameraData::pipe();
+	processHardwareAe(buffer);
 
 	/* Complete the buffer and the request. */
 	Request *request = buffer->request();
@@ -2362,6 +2531,7 @@ int SimplePipelineHandler::start(Camera *camera,
 	video->bufferReady.connect(data, &SimpleCameraData::imageBufferReady);
 
 	data->delayedCtrls_->reset();
+	data->resetHardwareAe();
 	data->frameStartSequence_ = 0;
 	data->frameStartSequences_.clear();
 	data->sensorControls_.clear();
