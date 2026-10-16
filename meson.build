@@ -252,6 +252,15 @@ if get_option('test')
     endforeach
 endif
 
+# The software ISP requires both the simple pipeline handler and its IPA. Keep
+# it out of builds that use the simple pipeline exclusively with a hardware
+# converter.
+softisp_enabled = pipelines.contains('simple') and \
+                  get_option('ipas').contains('simple')
+if softisp_enabled
+    config_h.set('HAVE_SOFTWARE_ISP', 1)
+endif
+
 # Utilities are parsed first to provide support for other components.
 subdir('utils')
 

@@ -83,6 +83,10 @@ mojoms_built = []
 foreach pipeline, file : pipeline_ipa_mojom_mapping
     name = file.split('.')[0]
 
+    if pipeline == 'simple' and not softisp_enabled
+        continue
+    endif
+
     # Avoid building duplicate mojom interfaces with the same interface file
     if name in mojoms_built
         continue
@@ -164,6 +168,10 @@ endforeach
 
 ipa_mojom_files = []
 foreach pipeline, file : pipeline_ipa_mojom_mapping
+    if pipeline == 'simple' and not softisp_enabled
+        continue
+    endif
+
     if file not in ipa_mojom_files
         ipa_mojom_files += file
     endif

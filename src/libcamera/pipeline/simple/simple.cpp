@@ -52,7 +52,9 @@
 #include "libcamera/internal/media_device.h"
 #include "libcamera/internal/pipeline_handler.h"
 #include "libcamera/internal/request.h"
+#ifdef HAVE_SOFTWARE_ISP
 #include "libcamera/internal/software_isp/software_isp.h"
+#endif
 #include "libcamera/internal/v4l2_subdevice.h"
 #include "libcamera/internal/v4l2_videodevice.h"
 
@@ -408,7 +410,9 @@ public:
 	bool useConversion_;
 
 	std::unique_ptr<Converter> converter_;
+#ifdef HAVE_SOFTWARE_ISP
 	std::unique_ptr<SoftwareIsp> swIsp_;
+#endif
 	SimpleFrames frameInfo_;
 	std::map<uint32_t, ControlList> sensorControls_;
 
@@ -451,9 +455,11 @@ private:
 	void conversionInputDone(FrameBuffer *buffer);
 	void conversionOutputDone(FrameBuffer *buffer);
 
+#ifdef HAVE_SOFTWARE_ISP
 	void ispStatsReady(uint32_t frame, uint32_t bufferId);
 	void metadataReady(uint32_t frame, const ControlList &metadata);
 	void setSensorControls(const ControlList &sensorControls);
+#endif
 };
 
 class SimpleCameraConfiguration : public CameraConfiguration
@@ -721,9 +727,8 @@ int SimpleCameraData::init()
 		}
 	}
 
-	/*
-	 * Instantiate Soft ISP if this is enabled for the given driver and no converter is used.
-	 */
+#ifdef HAVE_SOFTWARE_ISP
+	/* Instantiate Soft ISP if enabled and no converter is available. */
 	if (!converter_ && pipe->swIspEnabled()) {
 		swIsp_ = std::make_unique<SoftwareIsp>(pipe, sensor_.get(), &controlInfo_);
 		if (!swIsp_->isValid()) {
@@ -738,6 +743,7 @@ int SimpleCameraData::init()
 			swIsp_->setSensorControls.connect(this, &SimpleCameraData::setSensorControls);
 		}
 	}
+#endif
 
 	video_ = pipe->video(entities_.back().entity);
 	ASSERT(video_);
@@ -1353,6 +1359,7 @@ void SimpleCameraData::tryPipeline(unsigned int code, const Size &size)
 		if (converter_) {
 			config.outputFormats = converter_->formats(pixelFormat);
 			config.outputSizes = converter_->sizes(format.size);
+#ifdef HAVE_SOFTWARE_ISP
 		} else if (swIsp_) {
 			config.outputFormats = swIsp_->formats(pixelFormat);
 			config.outputSizes = swIsp_->sizes(pixelFormat, format.size);
@@ -1361,6 +1368,7 @@ void SimpleCameraData::tryPipeline(unsigned int code, const Size &size)
 				config.outputFormats = { pixelFormat };
 				config.outputSizes = config.captureSize;
 			}
+#endif
 		} else {
 			config.outputFormats = { pixelFormat };
 			config.outputSizes = config.captureSize;
@@ -1568,9 +1576,8 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
 			return;
 		}
 
-		if (converter_)
-			converter_->queueBuffers(buffer, conversionQueue_.front().outputs);
-		else {
+#ifdef HAVE_SOFTWARE_ISP
+		if (!converter_) {
 			/*
 			 * Bind the controls in effect for the captured RAW frame to
 			 * the request before handing the buffer to the asynchronous
@@ -1609,7 +1616,13 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
 			 */
 			swIsp_->queueBuffers(requestSequence, buffer,
 					     conversionQueue_.front().outputs);
+		} else {
+			converter_->queueBuffers(buffer, conversionQueue_.front().outputs);
 		}
+#else
+		ASSERT(converter_);
+		converter_->queueBuffers(buffer, conversionQueue_.front().outputs);
+#endif
 
 		conversionQueue_.pop();
 		return;
@@ -1671,6 +1684,7 @@ void SimpleCameraData::conversionOutputDone(FrameBuffer *buffer)
 		tryCompleteRequest(request);
 }
 
+#ifdef HAVE_SOFTWARE_ISP
 void SimpleCameraData::ispStatsReady(uint32_t frame, uint32_t bufferId)
 {
 	auto controls = sensorControls_.find(frame);
@@ -1719,6 +1733,7 @@ void SimpleCameraData::setSensorControls(const ControlList &sensorControls)
 		sensor_->setControls(&ctrls);
 	}
 }
+#endif
 
 /* Retrieve all source pads connected to a sink pad through active routes. */
 std::vector<const MediaPad *> SimpleCameraData::routedSourcePads(MediaPad *sink)
@@ -2020,12 +2035,19 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
 
 		/* Set the stride and frameSize. */
 		if (needConversion_ && !raw) {
-			std::tie(cfg.stride, cfg.frameSize) =
-				data_->converter_
-					? data_->converter_->strideAndFrameSize(cfg.pixelFormat,
-										cfg.size)
-					: data_->swIsp_->strideAndFrameSize(cfg.pixelFormat,
-									    cfg.size);
+			if (data_->converter_) {
+				std::tie(cfg.stride, cfg.frameSize) =
+					data_->converter_->strideAndFrameSize(cfg.pixelFormat,
+										 cfg.size);
+#ifdef HAVE_SOFTWARE_ISP
+			} else if (data_->swIsp_) {
+				std::tie(cfg.stride, cfg.frameSize) =
+					data_->swIsp_->strideAndFrameSize(cfg.pixelFormat,
+									      cfg.size);
+#endif
+			} else {
+				return Invalid;
+			}
 			if (cfg.stride == 0)
 				return Invalid;
 		} else {
@@ -2205,8 +2227,10 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
 	captureFormat.size = pipeConfig->captureSize;
 
 	uint32_t requested_bpl = 0;
+#ifdef HAVE_SOFTWARE_ISP
 	if (data->swIsp_)
 		requested_bpl = data->swIsp_->preferredInputStride(videoFormat.toPixelFormat(), pipeConfig->captureSize);
+#endif
 	captureFormat.planes[0].bpl = requested_bpl;
 
 	ret = video->setFormat(&captureFormat);
@@ -2262,13 +2286,18 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
 	inputCfg.stride = captureFormat.planes[0].bpl;
 	inputCfg.bufferCount = kNumInternalBuffers;
 
-	if (data->converter_) {
+	if (data->converter_)
 		return data->converter_->configure(inputCfg, outputCfgs);
-	} else {
+
+#ifdef HAVE_SOFTWARE_ISP
+	if (data->swIsp_) {
 		ipa::soft::IPAConfigInfo configInfo;
 		configInfo.sensorControls = data->sensor_->controls();
 		return data->swIsp_->configure(inputCfg, outputCfgs, configInfo);
 	}
+#endif
+
+	return -EINVAL;
 }
 
 int SimplePipelineHandler::exportFrameBuffers(Camera *camera, Stream *stream,
@@ -2281,15 +2310,21 @@ int SimplePipelineHandler::exportFrameBuffers(Camera *camera, Stream *stream,
 	 * Export buffers on the converter or capture video node, depending on
 	 * whether the converter is used or not.
 	 */
-	if (data->useConversion_ && stream != data->rawStream_)
-		return data->converter_
-			       ? data->converter_->exportBuffers(stream, count, buffers)
-			       : data->swIsp_->exportBuffers(stream, count, buffers);
-	else
-		return data->video_->exportBuffers(count, buffers);
+	if (data->useConversion_ && stream != data->rawStream_) {
+		if (data->converter_)
+			return data->converter_->exportBuffers(stream, count, buffers);
+#ifdef HAVE_SOFTWARE_ISP
+		if (data->swIsp_)
+			return data->swIsp_->exportBuffers(stream, count, buffers);
+#endif
+		return -EINVAL;
+	}
+
+	return data->video_->exportBuffers(count, buffers);
 }
 
-int SimplePipelineHandler::start(Camera *camera, const ControlList *controls)
+int SimplePipelineHandler::start(Camera *camera,
+				 [[maybe_unused]] const ControlList *controls)
 {
 	SimpleCameraData *data = cameraData(camera);
 	V4L2VideoDevice *video = data->video_;
@@ -2349,8 +2384,10 @@ int SimplePipelineHandler::start(Camera *camera, const ControlList *controls)
 	if (data->useConversion_) {
 		if (data->converter_)
 			ret = data->converter_->start();
+#ifdef HAVE_SOFTWARE_ISP
 		else if (data->swIsp_)
 			ret = data->swIsp_->start(controls ? *controls : ControlList());
+#endif
 		else
 			ret = 0;
 
@@ -2385,8 +2422,10 @@ void SimplePipelineHandler::stopDevice(Camera *camera)
 	if (data->useConversion_) {
 		if (data->converter_)
 			data->converter_->stop();
+#ifdef HAVE_SOFTWARE_ISP
 		else if (data->swIsp_)
 			data->swIsp_->stop();
+#endif
 	}
 
 	video->streamOff();
@@ -2427,7 +2466,9 @@ int SimplePipelineHandler::queueRequestDevice(Camera *camera, Request *request)
 		 */
 		if (data->useConversion_ && stream != data->rawStream_) {
 			buffers.emplace(stream, buffer);
+#ifdef HAVE_SOFTWARE_ISP
 			metadataRequired = !!data->swIsp_;
+#endif
 		} else {
 			ret = data->video_->queueBuffer(buffer);
 			if (ret < 0) {
@@ -2440,8 +2481,10 @@ int SimplePipelineHandler::queueRequestDevice(Camera *camera, Request *request)
 	data->frameInfo_.create(request, metadataRequired);
 	if (data->useConversion_) {
 		data->conversionQueue_.push({ request, std::move(buffers) });
+#ifdef HAVE_SOFTWARE_ISP
 		if (data->swIsp_)
 			data->swIsp_->queueRequest(request->sequence(), request->controls());
+#endif
 	}
 
 	ret = data->queueSingleFlash(request);
@@ -2577,6 +2620,7 @@ bool SimplePipelineHandler::matchDevice(std::shared_ptr<MediaDevice> media,
 		}
 	}
 
+#ifdef HAVE_SOFTWARE_ISP
 	if (info.swIspEnabled) {
 		/*
 		 * When the software ISP is enabled, the simple pipeline handler
@@ -2603,6 +2647,9 @@ bool SimplePipelineHandler::matchDevice(std::shared_ptr<MediaDevice> media,
 			}
 		}
 	}
+#else
+	swIspEnabled_ = false;
+#endif
 
 	/* Locate the sensors. */
 	std::vector<MediaEntity *> sensors = locateSensors(media.get());
