@@ -334,6 +334,7 @@ public:
 	void imageBufferReady(FrameBuffer *buffer);
 	void clearIncompleteRequests();
 	void resetHardwareAe();
+	void resetHardwareAwb();
 	int handleFocusControls(Request *request);
 	void updateAutoFocus(Request *request, const ControlList &metadata);
 	int handleFlashControls(Request *request);
@@ -423,6 +424,10 @@ public:
 	int32_t hardwareAeGain_ = 0;
 	int32_t hardwareAeGainMin_ = 0;
 	int32_t hardwareAeGainMax_ = 0;
+	bool hardwareAwbEnabled_ = false;
+	unsigned int hardwareAwbFramesUntilUpdate_ = 0;
+	int32_t hardwareAwbRed_ = 1024;
+	int32_t hardwareAwbBlue_ = 1024;
 #ifdef HAVE_SOFTWARE_ISP
 	std::unique_ptr<SoftwareIsp> swIsp_;
 #endif
@@ -467,7 +472,9 @@ private:
 	void tryCompleteRequest(Request *request);
 	void conversionInputDone(FrameBuffer *buffer);
 	void conversionOutputDone(FrameBuffer *buffer);
+	int setHardwareAwbControls(int32_t red, int32_t blue);
 	void processHardwareAe(FrameBuffer *buffer);
+	void processHardwareAwb(FrameBuffer *buffer);
 
 #ifdef HAVE_SOFTWARE_ISP
 	void ispStatsReady(uint32_t frame, uint32_t bufferId);
@@ -728,7 +735,8 @@ int SimpleCameraData::init()
 
 		LOG(SimplePipeline, Warning)
 			<< "Using hardware converter " << pipe->converterDeviceNode()
-			<< " with output-luma AE; AWB statistics are unavailable";
+			<< " with output-luma AE and chroma AWB";
+		hardwareAwbEnabled_ = true;
 
 		const ControlInfoMap &sensorControls = sensor_->controls();
 		auto exposure = sensorControls.find(V4L2_CID_EXPOSURE);
@@ -1729,6 +1737,44 @@ void SimpleCameraData::resetHardwareAe()
 		<< " gain " << hardwareAeGain_;
 }
 
+int SimpleCameraData::setHardwareAwbControls(int32_t red, int32_t blue)
+{
+	ControlList controls;
+	controls.set(V4L2_CID_RED_BALANCE, red);
+	controls.set(V4L2_CID_BLUE_BALANCE, blue);
+
+	bool applied = false;
+	for (Stream &stream : streams_) {
+		if (!converter_->isConfigured(&stream))
+			continue;
+
+		int ret = converter_->applyControls(&stream, controls);
+		if (ret)
+			return ret;
+		applied = true;
+	}
+
+	return applied ? 0 : -EINVAL;
+}
+
+void SimpleCameraData::resetHardwareAwb()
+{
+	static constexpr int32_t kBalanceUnit = 1024;
+
+	if (!hardwareAwbEnabled_ || !useConversion_)
+		return;
+
+	hardwareAwbRed_ = kBalanceUnit;
+	hardwareAwbBlue_ = kBalanceUnit;
+	hardwareAwbFramesUntilUpdate_ = 0;
+	int ret = setHardwareAwbControls(hardwareAwbRed_, hardwareAwbBlue_);
+	if (ret) {
+		LOG(SimplePipeline, Warning)
+			<< "Hardware converter lacks white-balance controls; AWB disabled";
+		hardwareAwbEnabled_ = false;
+	}
+}
+
 void SimpleCameraData::processHardwareAe(FrameBuffer *buffer)
 {
 	/*
@@ -1842,10 +1888,158 @@ void SimpleCameraData::processHardwareAe(FrameBuffer *buffer)
 	hardwareAeGain_ = gain;
 }
 
+void SimpleCameraData::processHardwareAwb(FrameBuffer *buffer)
+{
+	static constexpr unsigned int kUpdateInterval = 8;
+	static constexpr unsigned int kSampleStep = 8;
+	static constexpr unsigned int kMinimumSamples = 64;
+	static constexpr unsigned int kLumaMinimum = 32;
+	static constexpr unsigned int kLumaMaximum = 224;
+	static constexpr int kNeutralLimit = 48;
+	static constexpr double kDeadband = 1.5;
+	static constexpr double kAdaptation = 0.25;
+	static constexpr double kMinimumStep = 0.95;
+	static constexpr double kMaximumStep = 1.05;
+	static constexpr int32_t kBalanceMinimum = 512;
+	static constexpr int32_t kBalanceMaximum = 2048;
+
+	if (!hardwareAwbEnabled_)
+		return;
+
+	if (hardwareAwbFramesUntilUpdate_) {
+		--hardwareAwbFramesUntilUpdate_;
+		return;
+	}
+	hardwareAwbFramesUntilUpdate_ = kUpdateInterval;
+
+	Request *request = buffer->request();
+	const StreamConfiguration *configuration = nullptr;
+	for (const auto &[stream, output] : request->buffers()) {
+		if (output == buffer) {
+			configuration = &stream->configuration();
+			break;
+		}
+	}
+
+	if (!configuration || configuration->pixelFormat != formats::NV12)
+		return;
+
+	const unsigned int width = configuration->size.width;
+	const unsigned int height = configuration->size.height;
+	const unsigned int stride = configuration->stride;
+	if (width < 2 || height < 2 || stride < width ||
+	    buffer->planes().size() < 2)
+		return;
+
+	std::vector<DmaSyncer> dmaSyncers;
+	dmaSyncers.emplace_back(buffer->planes()[0].fd, DmaSyncer::SyncType::Read);
+	if (buffer->planes()[1].fd.get() != buffer->planes()[0].fd.get())
+		dmaSyncers.emplace_back(buffer->planes()[1].fd,
+					DmaSyncer::SyncType::Read);
+	MappedFrameBuffer mapped(buffer, MappedFrameBuffer::MapFlag::Read);
+	const size_t lumaSize = static_cast<size_t>(stride) * height;
+	const size_t chromaSize = static_cast<size_t>(stride) * (height / 2);
+	if (!mapped.isValid() || mapped.planes().size() < 2 ||
+	    mapped.planes()[0].size() < lumaSize ||
+	    mapped.planes()[1].size() < chromaSize) {
+		LOG(SimplePipeline, Warning)
+			<< "Failed to map hardware ISP output for AWB statistics";
+		return;
+	}
+
+	const Span<uint8_t> &luma = mapped.planes()[0];
+	const Span<uint8_t> &chroma = mapped.planes()[1];
+	uint64_t lumaSum = 0;
+	uint64_t uSum = 0;
+	uint64_t vSum = 0;
+	uint64_t weightSum = 0;
+	unsigned int samples = 0;
+	const unsigned int chromaWidth = width / 2;
+	const unsigned int chromaHeight = height / 2;
+
+	for (unsigned int y = kSampleStep / 2;
+	     y < chromaHeight; y += kSampleStep) {
+		const uint8_t *uvRow = chroma.data() +
+				       static_cast<size_t>(y) * stride;
+		const uint8_t *yRow = luma.data() +
+				      static_cast<size_t>(y * 2) * stride;
+		for (unsigned int x = kSampleStep / 2;
+		     x < chromaWidth; x += kSampleStep) {
+			const unsigned int yValue = yRow[x * 2];
+			if (yValue < kLumaMinimum || yValue > kLumaMaximum)
+				continue;
+
+			const unsigned int u = uvRow[x * 2];
+			const unsigned int v = uvRow[x * 2 + 1];
+			const int chromaDistance = std::max(std::abs(static_cast<int>(u) - 128),
+							    std::abs(static_cast<int>(v) - 128));
+			if (chromaDistance > kNeutralLimit)
+				continue;
+
+			const unsigned int weight = kNeutralLimit + 1 - chromaDistance;
+			lumaSum += yValue * weight;
+			uSum += u * weight;
+			vSum += v * weight;
+			weightSum += weight;
+			++samples;
+		}
+	}
+
+	if (samples < kMinimumSamples || !weightSum)
+		return;
+
+	const double meanY = static_cast<double>(lumaSum) / weightSum;
+	const double meanU = static_cast<double>(uSum) / weightSum;
+	const double meanV = static_cast<double>(vSum) / weightSum;
+	LOG(SimplePipeline, Debug)
+		<< "Hardware AWB mean YUV " << meanY << "/" << meanU << "/"
+		<< meanV << " balance " << hardwareAwbRed_ << "/"
+		<< hardwareAwbBlue_;
+
+	if (std::abs(meanU - 128.0) <= kDeadband &&
+	    std::abs(meanV - 128.0) <= kDeadband)
+		return;
+
+	const double red = meanY + 1.402 * (meanV - 128.0);
+	const double green = meanY - 0.344136 * (meanU - 128.0) -
+			     0.714136 * (meanV - 128.0);
+	const double blue = meanY + 1.772 * (meanU - 128.0);
+	if (red <= 1.0 || green <= 1.0 || blue <= 1.0)
+		return;
+
+	const double redStep = std::clamp(
+		1.0 + (green / red - 1.0) * kAdaptation,
+		kMinimumStep, kMaximumStep);
+	const double blueStep = std::clamp(
+		1.0 + (green / blue - 1.0) * kAdaptation,
+		kMinimumStep, kMaximumStep);
+	const int32_t nextRed = std::clamp<int32_t>(
+		std::lround(hardwareAwbRed_ * redStep),
+		kBalanceMinimum, kBalanceMaximum);
+	const int32_t nextBlue = std::clamp<int32_t>(
+		std::lround(hardwareAwbBlue_ * blueStep),
+		kBalanceMinimum, kBalanceMaximum);
+
+	if (nextRed == hardwareAwbRed_ && nextBlue == hardwareAwbBlue_)
+		return;
+
+	int ret = setHardwareAwbControls(nextRed, nextBlue);
+	if (ret) {
+		LOG(SimplePipeline, Warning)
+			<< "Failed to update hardware AWB controls; AWB disabled";
+		hardwareAwbEnabled_ = false;
+		return;
+	}
+
+	hardwareAwbRed_ = nextRed;
+	hardwareAwbBlue_ = nextBlue;
+}
+
 void SimpleCameraData::conversionOutputDone(FrameBuffer *buffer)
 {
 	SimplePipelineHandler *pipe = SimpleCameraData::pipe();
 	processHardwareAe(buffer);
+	processHardwareAwb(buffer);
 
 	/* Complete the buffer and the request. */
 	Request *request = buffer->request();
@@ -2532,6 +2726,7 @@ int SimplePipelineHandler::start(Camera *camera,
 
 	data->delayedCtrls_->reset();
 	data->resetHardwareAe();
+	data->resetHardwareAwb();
 	data->frameStartSequence_ = 0;
 	data->frameStartSequences_.clear();
 	data->sensorControls_.clear();

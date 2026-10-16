@@ -26,6 +26,7 @@
 
 namespace libcamera {
 
+class ControlList;
 class FrameBuffer;
 class MediaDevice;
 class PixelFormat;
@@ -83,6 +84,8 @@ public:
 	virtual int queueBuffers(FrameBuffer *input,
 				 const std::map<const Stream *, FrameBuffer *> &outputs,
 				 const V4L2Request *request = nullptr) = 0;
+	virtual int applyControls(const Stream *stream, ControlList &ctrls,
+				  const V4L2Request *request = nullptr) = 0;
 
 	virtual int setInputCrop(const Stream *stream, Rectangle *rect) = 0;
 	virtual std::pair<Rectangle, Rectangle> inputCropBounds() = 0;

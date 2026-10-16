@@ -227,6 +227,16 @@ Converter::~Converter()
  */
 
 /**
+ * \fn Converter::applyControls()
+ * \brief Apply controls to an output stream
+ * \param[in] stream The output stream on which to apply the controls
+ * \param[inout] ctrls The controls to apply
+ * \param[in] request An optional request
+ *
+ * \return 0 on success or a negative error code otherwise
+ */
+
+/**
  * \fn Converter::setInputCrop()
  * \brief Set the crop rectangle \a rect for \a stream
  * \param[in] stream The output stream

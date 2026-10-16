@@ -75,7 +75,8 @@ public:
 	std::pair<Rectangle, Rectangle> inputCropBounds() override { return inputCropBounds_; }
 	std::pair<Rectangle, Rectangle> inputCropBounds(const Stream *stream) override;
 
-	int applyControls(const Stream *stream, ControlList &ctrls, const V4L2Request *request = nullptr);
+	int applyControls(const Stream *stream, ControlList &ctrls,
+			  const V4L2Request *request = nullptr) override;
 
 	int allocateRequests(unsigned int count,
 			     std::vector<std::unique_ptr<V4L2Request>> *requests);
