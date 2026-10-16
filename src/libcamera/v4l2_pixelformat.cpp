@@ -103,8 +103,6 @@ const std::map<V4L2PixelFormat, V4L2PixelFormat::Info> vpf2pf{
 		{ formats::NV12, "Y/CbCr 4:2:0" } },
 	{ V4L2PixelFormat(V4L2_PIX_FMT_NV12M),
 		{ formats::NV12, "Y/CbCr 4:2:0 (N-C)" } },
-	{ V4L2PixelFormat(V4L2_PIX_FMT_TP10),
-		{ formats::TP10, "QCOM 10-bit Y/CbCr 4:2:0 Packed" } },
 	{ V4L2PixelFormat(V4L2_PIX_FMT_NV21),
 		{ formats::NV21, "Y/CrCb 4:2:0" } },
 	{ V4L2PixelFormat(V4L2_PIX_FMT_NV21M),

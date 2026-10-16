@@ -366,16 +366,6 @@ const std::map<PixelFormat, PixelFormatInfo> pixelFormatInfo{
 		.pixelsPerGroup = 2,
 		.planes = {{ { 2, 1 }, { 2, 2 }, { 0, 0 } }},
 	} },
-	{ formats::TP10, {
-		.name = "TP10",
-		.format = formats::TP10,
-		.v4l2Formats = { V4L2PixelFormat(V4L2_PIX_FMT_TP10), },
-		.bitsPerPixel = 15,
-		.colourEncoding = PixelFormatInfo::ColourEncodingYUV,
-		.packed = true,
-		.pixelsPerGroup = 3,
-		.planes = {{ { 4, 1 }, { 4, 2 }, { 0, 0 } }},
-	} },
 	{ formats::NV21, {
 		.name = "NV21",
 		.format = formats::NV21,
