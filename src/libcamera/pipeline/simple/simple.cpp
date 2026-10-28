@@ -1784,9 +1784,13 @@ void SimpleCameraData::processHardwareAe(FrameBuffer *buffer)
 	static constexpr unsigned int kUpdateInterval = 8;
 	static constexpr unsigned int kSampleStep = 16;
 	static constexpr double kBlackLevel = 16.0;
-	static constexpr double kTargetMean = 96.0;
+	static constexpr double kTargetMean = 112.0;
 	static constexpr double kTargetTolerance = 8.0;
 	static constexpr double kMaximumStep = 2.0;
+	static constexpr double kHighlightLimit = 0.03;
+	static constexpr double kHighlightSevere = 0.06;
+	static constexpr double kHighlightFloor = 80.0;
+	static constexpr unsigned int kHighlightCode = 250;
 
 	if (!hardwareAeEnabled_)
 		return;
@@ -1827,10 +1831,15 @@ void SimpleCameraData::processHardwareAe(FrameBuffer *buffer)
 	const Span<uint8_t> &luma = mapped.planes()[0];
 	uint64_t sum = 0;
 	uint64_t samples = 0;
+	uint64_t clipped = 0;
 	for (unsigned int y = kSampleStep / 2; y < height; y += kSampleStep) {
 		const uint8_t *row = luma.data() + static_cast<size_t>(y) * stride;
 		for (unsigned int x = kSampleStep / 2; x < width; x += kSampleStep) {
-			sum += row[x];
+			const unsigned int value = row[x];
+
+			sum += value;
+			if (value >= kHighlightCode)
+				++clipped;
 			++samples;
 		}
 	}
@@ -1839,16 +1848,25 @@ void SimpleCameraData::processHardwareAe(FrameBuffer *buffer)
 		return;
 
 	const double mean = static_cast<double>(sum) / samples;
+	const double clipRatio = static_cast<double>(clipped) / samples;
+	double target = kTargetMean;
+
+	if (clipRatio > kHighlightSevere && mean > kHighlightFloor)
+		target = std::min(target, mean * 0.85);
+	else if (clipRatio > kHighlightLimit && mean > kHighlightFloor)
+		target = std::min(target, mean);
+
 	LOG(SimplePipeline, Debug)
-		<< "Hardware AE mean " << mean << " exposure "
+		<< "Hardware AE mean " << mean << " clip " << clipRatio
+		<< " target " << target << " exposure "
 		<< hardwareAeExposure_ << " gain " << hardwareAeGain_;
 
-	if (mean >= kTargetMean - kTargetTolerance &&
-	    mean <= kTargetMean + kTargetTolerance)
+	if (mean >= target - kTargetTolerance &&
+	    mean <= target + kTargetTolerance)
 		return;
 
 	const double signal = std::max(mean - kBlackLevel, 1.0);
-	const double targetSignal = kTargetMean - kBlackLevel;
+	const double targetSignal = std::max(target - kBlackLevel, 1.0);
 	const double factor = std::clamp(targetSignal / signal,
 					 1.0 / kMaximumStep, kMaximumStep);
 	const double targetProduct = static_cast<double>(hardwareAeExposure_) *
