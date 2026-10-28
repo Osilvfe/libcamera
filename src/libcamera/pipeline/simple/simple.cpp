@@ -321,7 +321,8 @@ class SimpleCameraData : public Camera::Private
 public:
 	SimpleCameraData(SimplePipelineHandler *pipe,
 			 unsigned int numStreams,
-			 MediaEntity *sensor);
+			 MediaEntity *sensor,
+			 const std::set<MediaEntity *> &reservedEntities = {});
 
 	bool isValid() const { return sensor_ != nullptr; }
 	SimplePipelineHandler *pipe();
@@ -579,7 +580,8 @@ private:
 
 SimpleCameraData::SimpleCameraData(SimplePipelineHandler *pipe,
 				   unsigned int numStreams,
-				   MediaEntity *sensor)
+				   MediaEntity *sensor,
+				   const std::set<MediaEntity *> &reservedEntities)
 	: Camera::Private(pipe), streams_(numStreams), rawStream_(nullptr),
 	  focusLens_(nullptr), focusPosition_(0), focusMinimum_(0),
 	  focusMaximum_(0), afMode_(controls::AfModeManual),
@@ -652,6 +654,8 @@ SimpleCameraData::SimpleCameraData(SimplePipelineHandler *pipe,
 		for (const MediaPad *pad : pads) {
 			for (MediaLink *link : pad->links()) {
 				MediaEntity *next = link->sink()->entity();
+				if (reservedEntities.count(next))
+					continue;
 				if (visited.find(next) == visited.end()) {
 					queue.push({ next, link->sink() });
 
@@ -1394,7 +1398,8 @@ void SimpleCameraData::tryPipeline(unsigned int code, const Size &size)
 
 		if (converter_) {
 			config.outputFormats = converter_->formats(pixelFormat);
-			config.outputSizes = converter_->sizes(format.size);
+			config.outputSizes = pipe()->converterDeviceNode().empty() ?
+				converter_->sizes(format.size) : SizeRange(format.size);
 #ifdef HAVE_SOFTWARE_ISP
 		} else if (swIsp_) {
 			config.outputFormats = swIsp_->formats(pixelFormat);
@@ -3053,8 +3058,18 @@ bool SimplePipelineHandler::matchDevice(std::shared_ptr<MediaDevice> media,
 	pipelines.reserve(sensors.size());
 
 	for (MediaEntity *sensor : sensors) {
+		const std::set<MediaEntity *> reservedEntities =
+			std::string(info.driver) == "qcom-camss" ? entities :
+								std::set<MediaEntity *>{};
 		std::unique_ptr<SimpleCameraData> data =
-			std::make_unique<SimpleCameraData>(this, numStreams, sensor);
+			std::make_unique<SimpleCameraData>(this, numStreams, sensor,
+						 reservedEntities);
+		if (!data->isValid() && !reservedEntities.empty()) {
+			LOG(SimplePipeline, Warning)
+				<< "No independent pipeline for sensor '"
+				<< sensor->name() << "', falling back to shared resources";
+			data = std::make_unique<SimpleCameraData>(this, numStreams, sensor);
+		}
 		if (!data->isValid()) {
 			LOG(SimplePipeline, Error)
 				<< "No valid pipeline for sensor '"
